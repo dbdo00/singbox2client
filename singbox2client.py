@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-singbox2client.py - convert sing-box SERVER config to client artifacts.
+singbox2client.py - generate fresh sing-box server configs, or convert an existing server config to client artifacts.
 
-Supports inbound types: vless, hysteria2
+Modes:
+  generate - create a server config with fresh secrets (vless-reality, vless-ws, hysteria2)
+  convert  - turn a server config JSON into client artifacts
+
+Supported inbound types: vless, hysteria2, naive
 Outputs:
-  - share links (vless://, hy2://) + terminal QR (ASCII/Unicode)
+  - share links (vless://, hy2://, naive+https://) + terminal QR (ASCII/Unicode)
   - Clash/Mihomo YAML proxy config
   - sing-box client JSON (for `sing-box check` / import)
 
@@ -14,13 +18,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
+import ipaddress
 import json
 import os
+import re
 import secrets
+import shutil
 import socket
+import subprocess
 import sys
 import threading
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from copy import deepcopy
 from pathlib import Path
@@ -134,10 +144,16 @@ def _b64url_decode_raw(s: str) -> bytes:
     return base64.urlsafe_b64decode(s)
 
 
+_KNOWN_REALITY_PUBLIC_KEYS: dict[str, str] = {}
+
+
 def derive_reality_public_key(private_key: str) -> str:
     """Derive X25519 public key (base64url, no padding) from sing-box reality private key."""
     if not private_key:
         return ""
+    cached = _KNOWN_REALITY_PUBLIC_KEYS.get(private_key)
+    if cached:
+        return cached
     raw = _b64url_decode_raw(private_key)
     # try cryptography
     try:
@@ -315,9 +331,25 @@ def build_hysteria2_link(ib: dict, host: str, tag: str) -> str:
     return uri
 
 
+def build_naive_link(ib: dict, host: str, tag: str) -> str:
+    users = ib.get("users") or []
+    user = users[0] if users else {}
+    username = str(user.get("username", ""))
+    password = str(user.get("password", ""))
+    port = ib.get("listen_port", ib.get("port", 443))
+    scheme = "naive+https"
+    if (ib.get("network") or "").lower() == "udp":
+        scheme = "naive+quic"
+    auth = ""
+    if username or password:
+        auth = f"{quote(username, safe='')}:{quote(password, safe='')}@"
+    return f"{scheme}://{auth}{host}:{port}#{quote(tag)}"
+
+
 LINK_BUILDERS = {
     "vless": build_vless_link,
     "hysteria2": build_hysteria2_link,
+    "naive": build_naive_link,
 }
 
 
@@ -401,9 +433,37 @@ def build_hysteria2_outbound(inbound: dict, host: str, tag: str) -> dict:
     return out
 
 
+def build_naive_outbound(inbound: dict, host: str, tag: str) -> dict:
+    users = inbound.get("users") or []
+    user = users[0] if users else {}
+    out = {
+        "type": "naive",
+        "tag": tag,
+        "server": host,
+        "server_port": inbound.get("listen_port", inbound.get("port", 443)),
+        "username": str(user.get("username", "")),
+        "password": str(user.get("password", "")),
+    }
+    tls = extract_tls(inbound)
+    if tls.get("enabled"):
+        tls_out = {"enabled": True}
+        if tls.get("server_name"):
+            tls_out["server_name"] = tls["server_name"]
+        # naive outbound only supports server_name/certificate/certificate_path/ech
+        out["tls"] = tls_out
+    else:
+        # naive outbound requires TLS; keep a minimal enabled tls block
+        out["tls"] = {"enabled": True}
+    network = (inbound.get("network") or "").lower()
+    if network == "udp":
+        out["quic"] = True
+    return out
+
+
 SB_OUTBOUND_BUILDERS = {
     "vless": build_vless_outbound,
     "hysteria2": build_hysteria2_outbound,
+    "naive": build_naive_outbound,
 }
 
 
@@ -540,18 +600,6 @@ def build_singbox_client_config(outbounds: list[dict], tun: bool = False) -> dic
                 "stack": "system",
             }
         ]
-        dns = {
-            "servers": [
-                {"type": "https", "tag": "dns-cn", "server": "1.12.12.12", "path": "/dns-query"},
-                {"type": "https", "tag": "dns-remote", "detour": proxy_tag, "server": "1.1.1.1", "path": "/dns-query"},
-            ],
-            "rules": [
-                {"rule_set": "geosite-cn", "server": "dns-cn"},
-            ],
-            "final": "dns-remote",
-            "strategy": "ipv4_only",
-        }
-        default_domain_resolver = "dns-cn"
     else:
         inbounds = [
             {
@@ -561,17 +609,24 @@ def build_singbox_client_config(outbounds: list[dict], tun: bool = False) -> dic
                 "listen_port": 7890,
             }
         ]
-        dns = {
-            "servers": [
-                {"tag": "local", "type": "udp", "server": "223.5.5.5"},
-                {"tag": "google", "type": "udp", "server": "8.8.8.8"},
-            ],
-            "final": "local",
-        }
-        default_domain_resolver = "local"
+    dns = {
+        "servers": [
+            {"type": "https", "tag": "dns-cn", "server": "1.12.12.12", "path": "/dns-query"},
+            {"type": "https", "tag": "dns-remote", "detour": proxy_tag, "server": "1.1.1.1", "path": "/dns-query"},
+        ],
+        "rules": [
+            {"rule_set": "geosite-cn", "server": "dns-cn"},
+        ],
+        "final": "dns-remote",
+        "strategy": "ipv4_only",
+    }
+    rule_set_client = "rule-set-http"
     return {
         "log": {"level": "info", "timestamp": True},
         "dns": dns,
+        "http_clients": [
+            {"tag": rule_set_client, "detour": proxy_tag},
+        ],
         "inbounds": inbounds,
         "outbounds": outs,
         "route": {
@@ -588,17 +643,17 @@ def build_singbox_client_config(outbounds: list[dict], tun: bool = False) -> dic
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
-                    "download_detour": "direct",
+                    "http_client": rule_set_client,
                 },
                 {
                     "tag": "geosite-cn",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
-                    "download_detour": "direct",
+                    "http_client": rule_set_client,
                 },
             ],
-            "default_domain_resolver": default_domain_resolver,
+            "default_domain_resolver": "dns-cn",
             "auto_detect_interface": True,
             "final": proxy_tag,
         },
@@ -801,13 +856,344 @@ def make_serve_routes(sb_path: Path, clash_path: Path) -> tuple[str, str, dict[s
     return sb_route, clash_route, routes
 
 
+# ------------------------- server config generation -------------------------
+
+GEN_PROTOCOLS = ("vless-reality", "vless-ws", "hysteria2")
+TLS_MODES = ("selfsigned", "cert", "acme")
+
+
+def write_bytes_secure(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    os.chmod(path, mode)
+
+
+def write_text_secure(path: Path, text: str, mode: int = 0o600) -> None:
+    write_bytes_secure(path, text.encode("utf-8"), mode)
+
+
+def _is_ip_address(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _safe_filename(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._-") or "server"
+
+
+def _ask(text: str, default=None, *, allow_blank: bool = False, interactive: bool = True):
+    if not interactive:
+        return default
+    suffix = f" [{default}]" if default not in (None, "") else ""
+    while True:
+        try:
+            answer = input(f"{text}{suffix}: ").strip()
+        except EOFError:
+            return default
+        if answer == "":
+            if default is not None:
+                return default
+            if allow_blank:
+                return None
+            eprint("  a value is required")
+            continue
+        return answer
+
+
+def _ask_choice(text: str, options: list[tuple[str, str]], default: str, interactive: bool) -> str:
+    if not interactive:
+        return default
+    default_index = next(i for i, (value, _) in enumerate(options, 1) if value == default)
+    print(f"{text}:")
+    for i, (_, label) in enumerate(options, 1):
+        print(f"  {i}) {label}")
+    lookup = {str(i): value for i, (value, _) in enumerate(options, 1)}
+    lookup.update({value.lower(): value for value, _ in options})
+    while True:
+        try:
+            raw = input(f"Choice [{default_index}]: ").strip().lower()
+        except EOFError:
+            return default
+        if not raw:
+            return default
+        choice = lookup.get(raw)
+        if choice:
+            return choice
+        eprint("  invalid choice")
+
+
+def _ask_port(args, interactive: bool) -> int:
+    if args.port is not None:
+        port = int(args.port)
+        if not 1 <= port <= 65535:
+            raise SystemExit(f"[error] port out of range: {port}")
+        return port
+    if not interactive:
+        return 443
+    while True:
+        try:
+            raw = input("Listen port [443]: ").strip() or "443"
+        except EOFError:
+            return 443
+        try:
+            port = int(raw)
+        except ValueError:
+            eprint("  port must be a number between 1 and 65535")
+            continue
+        if 1 <= port <= 65535:
+            return port
+        eprint("  port must be a number between 1 and 65535")
+
+
+def _ask_obfs(args, interactive: bool) -> bool:
+    if args.obfs is not None:
+        return bool(args.obfs)
+    if not interactive:
+        return True
+    try:
+        raw = input("Enable Hysteria2 obfs (salamander)? [Y/n]: ").strip().lower()
+    except EOFError:
+        return True
+    return raw not in ("n", "no", "0", "false")
+
+
+def generate_reality_keypair() -> tuple[str, str]:
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+        key = X25519PrivateKey.generate()
+        private_raw = key.private_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PrivateFormat.Raw,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        public_raw = key.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        return _b64url_raw(private_raw), _b64url_raw(public_raw)
+    except Exception:
+        pass
+    try:
+        from nacl.public import PrivateKey
+        key = PrivateKey.generate()
+        return _b64url_raw(bytes(key)), _b64url_raw(bytes(key.public_key))
+    except Exception:
+        pass
+    exe = shutil.which("sing-box")
+    if exe:
+        result = subprocess.run([exe, "generate", "reality-keypair"], capture_output=True, text=True)
+        if result.returncode == 0:
+            fields = {}
+            for line in result.stdout.splitlines():
+                if ":" in line:
+                    key, value = line.split(":", 1)
+                    fields[key.strip().lower()] = value.strip()
+            top, bottom = fields.get("privatekey"), fields.get("publickey")
+            if top and bottom:
+                return top, bottom
+    raise SystemExit(
+        "[error] cannot generate a Reality X25519 keypair; install cryptography "
+        "(`pip install cryptography`), pynacl, or the sing-box binary"
+    )
+
+
+def generate_self_signed_cert(cert_path: Path, key_path: Path, name: str) -> None:
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+    except ImportError:
+        x509 = None
+    if x509 is not None:
+        try:
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+            alt = x509.IPAddress(ipaddress.ip_address(name)) if _is_ip_address(name) else x509.DNSName(name)
+            now = datetime.datetime.now(datetime.timezone.utc)
+            cert = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(subject)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - datetime.timedelta(days=1))
+                .not_valid_after(now + datetime.timedelta(days=3650))
+                .add_extension(x509.SubjectAlternativeName([alt]), critical=False)
+                .sign(key, hashes.SHA256())
+            )
+            write_bytes_secure(cert_path, cert.public_bytes(serialization.Encoding.PEM), 0o644)
+            write_bytes_secure(
+                key_path,
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.TraditionalOpenSSL,
+                    serialization.NoEncryption(),
+                ),
+                0o600,
+            )
+            return
+        except Exception as ex:
+            eprint(f"[warn] cryptography certificate generation failed ({ex}); trying openssl")
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise SystemExit("[error] cannot generate a self-signed certificate; install cryptography or openssl")
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = "IP" if _is_ip_address(name) else "DNS"
+    result = subprocess.run(
+        [
+            openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", str(key_path), "-out", str(cert_path), "-days", "3650",
+            "-subj", f"/CN={name}", "-addext", f"subjectAltName={prefix}:{name}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit(f"[error] openssl failed to generate certificate: {(result.stderr or result.stdout).strip()}")
+    os.chmod(key_path, 0o600)
+    os.chmod(cert_path, 0o644)
+
+
+def build_tls_config(args, interactive: bool, tag: str, server_path: Path) -> dict:
+    tls_mode = args.tls_mode
+    if tls_mode is None:
+        tls_mode = _ask_choice(
+            "TLS certificate source",
+            [
+                ("selfsigned", "self-signed certificate (automatic, best for testing)"),
+                ("cert", "existing certificate and key files"),
+                ("acme", "ACME / Let's Encrypt (needs a domain)"),
+            ],
+            "selfsigned",
+            interactive,
+        )
+    if tls_mode == "selfsigned":
+        name = args.sni or _ask("Server name (SNI)", default="localhost", interactive=interactive) or "localhost"
+        stem = _safe_filename(tag)
+        cert_path = (server_path.parent / f"{stem}-cert.pem").resolve()
+        key_path = (server_path.parent / f"{stem}-key.pem").resolve()
+        generate_self_signed_cert(cert_path, key_path, name)
+        eprint(f"[info] generated self-signed certificate: {cert_path} (key: {key_path})")
+        return {
+            "enabled": True,
+            "server_name": name,
+            "certificate_path": str(cert_path),
+            "key_path": str(key_path),
+            "insecure": True,
+        }
+    if tls_mode == "cert":
+        cert = args.cert or _ask("Certificate path", interactive=interactive)
+        key = args.key or _ask("Key path", interactive=interactive)
+        if not cert or not key:
+            raise SystemExit("[error] --cert and --key are required for --tls-mode cert")
+        name = args.sni or _ask("Server name (SNI)", default="localhost", interactive=interactive) or "localhost"
+        cert_path = Path(cert).expanduser().resolve()
+        key_path = Path(key).expanduser().resolve()
+        if not cert_path.is_file():
+            raise SystemExit(f"[error] certificate not found: {cert}")
+        if not key_path.is_file():
+            raise SystemExit(f"[error] key not found: {key}")
+        return {"enabled": True, "server_name": name, "certificate_path": str(cert_path), "key_path": str(key_path)}
+    domain = args.sni or _ask("Domain for ACME (also used as SNI)", interactive=interactive)
+    if not domain:
+        raise SystemExit("[error] --sni (domain) is required for --tls-mode acme")
+    email = args.acme_email or _ask("ACME account email (optional)", allow_blank=True, interactive=interactive)
+    acme = {"domain": [domain]}
+    if email:
+        acme["email"] = email
+    return {"enabled": True, "server_name": domain, "acme": acme}
+
+
+def build_generated_server_config(args, interactive: bool) -> tuple[dict, str]:
+    protocol = args.protocol
+    if protocol is None:
+        protocol = _ask_choice(
+            "Choose protocol",
+            [
+                ("vless-reality", "VLESS + Reality (recommended, no certificate needed)"),
+                ("vless-ws", "VLESS + WebSocket + TLS"),
+                ("hysteria2", "Hysteria2 (QUIC)"),
+            ],
+            "vless-reality",
+            interactive,
+        )
+    port = _ask_port(args, interactive)
+    default_tags = {"vless-reality": "vless-reality", "vless-ws": "vless-ws", "hysteria2": "hysteria2"}
+    tag = args.tag or _ask("Inbound tag", default=default_tags[protocol], interactive=interactive) or default_tags[protocol]
+    server_path = Path(args.server_out).expanduser()
+    inbound = {"tag": tag, "listen": "::", "listen_port": port}
+
+    if protocol == "vless-reality":
+        sni = args.sni or _ask("Reality SNI / handshake domain", default="www.microsoft.com", interactive=interactive) or "www.microsoft.com"
+        private_key, public_key = generate_reality_keypair()
+        _KNOWN_REALITY_PUBLIC_KEYS[private_key] = public_key
+        inbound.update({
+            "type": "vless",
+            "users": [{"uuid": str(uuid.uuid4()), "flow": "xtls-rprx-vision"}],
+            "tls": {
+                "enabled": True,
+                "server_name": sni,
+                "reality": {
+                    "enabled": True,
+                    "handshake": {"server": sni, "server_port": 443},
+                    "private_key": private_key,
+                    "short_id": [secrets.token_hex(8)],
+                },
+            },
+        })
+    elif protocol == "vless-ws":
+        tls = build_tls_config(args, interactive, tag, server_path)
+        ws_path = args.ws_path or f"/{secrets.token_hex(8)}"
+        if not ws_path.startswith("/"):
+            ws_path = "/" + ws_path
+        inbound.update({
+            "type": "vless",
+            "users": [{"uuid": str(uuid.uuid4())}],
+            "transport": {"type": "ws", "path": ws_path},
+            "tls": tls,
+        })
+    else:
+        tls = build_tls_config(args, interactive, tag, server_path)
+        inbound.update({
+            "type": "hysteria2",
+            "users": [{"password": secrets.token_urlsafe(24)}],
+            "tls": tls,
+        })
+        if _ask_obfs(args, interactive):
+            inbound["obfs"] = {"type": "salamander", "password": secrets.token_urlsafe(16)}
+
+    cfg = {
+        "log": {"level": "info", "timestamp": True},
+        "inbounds": [inbound],
+        "outbounds": [{"type": "direct", "tag": "direct"}],
+    }
+    return cfg, tag
+
+
+def validate_singbox_config(path: Path) -> None:
+    exe = shutil.which("sing-box")
+    if not exe:
+        eprint("[warn] sing-box binary not found; skipping config validation")
+        return
+    result = subprocess.run([exe, "check", "-c", str(path)], capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise SystemExit(f"[error] sing-box check failed for {path}:\n{detail}")
+    eprint(f"[ok] sing-box check passed: {path}")
+
+
 # ------------------------- main -------------------------
 
-def parse_args():
-    p = argparse.ArgumentParser(
-        description="Convert sing-box server config to client configs (vless/hysteria2)."
-    )
-    p.add_argument("server_config", nargs="?", default=None, help="Path to sing-box server config JSON (default: auto-detect)")
+def add_conversion_output_args(p):
     p.add_argument("--host", default=None, help="Public server host/IP for proxies (default: read from config or auto-detect)")
     p.add_argument("--name-prefix", default="", help="Optional prefix for generated names")
     p.add_argument("--singbox-out", default="client-singbox.json", help="Output sing-box client JSON path")
@@ -822,13 +1208,40 @@ def parse_args():
     p.add_argument("--name", default=None, help="Profile name used in SFA import link (default: hostname/config tag)")
     p.add_argument("--target", choices=["sfa", "cmfa", "all"], default="all", help="Which import QR to show (default: all)")
     p.add_argument("--tun", action="store_true", help="Include TUN inbound/settings in generated client configs")
-    return p.parse_args()
 
 
-def main():
-    args = parse_args()
-    config_path = find_server_config(args.server_config)
-    cfg = load_json(config_path)
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Convert sing-box server config to client configs (vless/hysteria2). Use 'generate' to create a fresh server config interactively."
+    )
+    p.add_argument("server_config", nargs="?", default=None, help="Path to sing-box server config JSON (default: auto-detect)")
+    add_conversion_output_args(p)
+    return p.parse_args(argv)
+
+
+def parse_generate_args(argv=None):
+    p = argparse.ArgumentParser(
+        prog="singbox2client.py generate",
+        description="Interactively generate a fresh sing-box server config with new secrets, then emit client configs.",
+    )
+    p.add_argument("--protocol", choices=list(GEN_PROTOCOLS), default=None, help="Protocol to generate (default: ask, or vless-reality non-interactively)")
+    p.add_argument("--port", type=int, default=None, help="Inbound listen port (default: 443)")
+    p.add_argument("--tag", default=None, help="Inbound tag (default: protocol name)")
+    p.add_argument("--sni", default=None, help="SNI / handshake domain (Reality) or server name / ACME domain (TLS)")
+    p.add_argument("--tls-mode", choices=list(TLS_MODES), default=None, help="TLS certificate source for TLS protocols (default: selfsigned)")
+    p.add_argument("--cert", default=None, help="Existing certificate path for --tls-mode cert")
+    p.add_argument("--key", default=None, help="Existing private key path for --tls-mode cert")
+    p.add_argument("--acme-email", default=None, help="Optional ACME account email")
+    p.add_argument("--obfs", action=argparse.BooleanOptionalAction, default=None, help="Enable Hysteria2 salamander obfs (default: yes)")
+    p.add_argument("--ws-path", default=None, help="WebSocket path for --protocol vless-ws (default: random)")
+    p.add_argument("--server-out", default="server.json", help="Output path for the generated server config (default: server.json)")
+    p.add_argument("--force", action="store_true", help="Overwrite an existing server config file")
+    p.add_argument("--yes", action="store_true", help="Accept defaults without prompting")
+    add_conversion_output_args(p)
+    return p.parse_args(argv)
+
+
+def emit_clients(cfg: dict, args) -> None:
     host = resolve_host(cfg, args.host)
     profile_name = args.name or default_profile_name(cfg)
 
@@ -858,6 +1271,8 @@ def main():
             sb_outbounds.append(sb)
         if clash:
             clash_proxies.append(clash)
+        elif proto == "naive":
+            eprint(f"[warn] Clash/Mihomo does not support naive natively; skipped in clash config: {tag}")
 
     if not sb_outbounds:
         raise SystemExit(f"[error] no supported inbounds found (supported: {', '.join(SB_OUTBOUND_BUILDERS)}). found: {skipped}")
@@ -920,11 +1335,14 @@ def main():
 
     # CMFA (Clash Meta for Android) QR import
     if clash_url and show_cmfa:
-        print("=" * 60)
-        print("CMFA (Clash Meta for Android)")
-        print("=" * 60)
-        print(f"URL: {clash_url}")
-        print_qr_terminal(clash_url, label="Scan (CMFA):")
+        if clash_proxies:
+            print("=" * 60)
+            print("CMFA (Clash Meta for Android)")
+            print("=" * 60)
+            print(f"URL: {clash_url}")
+            print_qr_terminal(clash_url, label="Scan (CMFA):")
+        else:
+            eprint("[warn] no Clash/Mihomo proxies generated; skipping CMFA QR")
 
     if args.print_clash:
         print("=" * 60)
@@ -955,6 +1373,47 @@ def main():
             print("\n[info] stopped")
         finally:
             httpd.shutdown()
+
+
+def main_convert(argv=None) -> None:
+    args = parse_args(argv)
+    config_path = find_server_config(args.server_config)
+    cfg = load_json(config_path)
+    emit_clients(cfg, args)
+
+
+def main_generate(argv=None) -> None:
+    args = parse_generate_args(argv)
+    interactive = sys.stdin.isatty() and not args.yes
+    server_path = Path(args.server_out).expanduser()
+    if server_path.exists() and not args.force:
+        raise SystemExit(
+            f"[error] {server_path} already exists; pass --force to overwrite "
+            "(regenerating secrets invalidates existing clients)"
+        )
+    cfg, tag = build_generated_server_config(args, interactive)
+    if args.host is None:
+        args.host = _ask(
+            "Client server address (blank = auto-detect public IP)",
+            allow_blank=True,
+            interactive=interactive,
+        )
+    write_text_secure(server_path, dump_json(cfg), 0o600)
+    eprint(f"[ok] server config written: {server_path} (mode 0600)")
+    validate_singbox_config(server_path)
+    if args.name is None:
+        args.name = tag
+    emit_clients(cfg, args)
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv and argv[0] == "generate":
+        main_generate(argv[1:])
+    elif argv and argv[0] == "convert":
+        main_convert(argv[1:])
+    else:
+        main_convert(argv)
 
 
 if __name__ == "__main__":
