@@ -45,7 +45,7 @@ singbox2client convert server.json
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dbdo00/singbox2client/main/singbox2client.py -o ~/.local/bin/singbox2client
+curl -fsSL https://raw.githubusercontent.com/dbdo00/singbox2client/master/singbox2client.py -o ~/.local/bin/singbox2client
 chmod +x ~/.local/bin/singbox2client
 ```
 
