@@ -10,6 +10,29 @@ singbox2client generate
 
 Walks through a few options (protocol, port, SNI/TLS mode, tag), generates new keys/passwords/tokens, writes `server.json` with mode `0600`, validates it with `sing-box check`, then produces the client artifacts and QR codes. Non-interactive use is supported via flags (`--yes`, `--protocol`, `--host`, etc.); see `singbox2client generate --help`.
 
+### Tailscale endpoint
+
+```bash
+singbox2client generate --tailscale
+```
+
+Adds a `tailscale` endpoint to the generated `server.json` using a relative state directory (`<tag>-tailscale-state` by default, resolved by sing-box from its working directory so the config stays portable across Linux and Windows; override with `--tailscale-state-dir`). This is sing-box only (Clash/Mihomo has no endpoint concept) and requires sing-box 1.12+ (validated on 1.14.9).
+
+- **Browser login (default):** start `sing-box run -c server.json`; sing-box prints `Waiting for authentication: https://login.tailscale.com/a/...`. Open that URL in a browser to grant tailnet permissions. The URL is generated fresh by sing-box on each unauthenticated start. On Windows, run the same command in PowerShell or Command Prompt, or use the sing-box dashboard under **Tools > Endpoints**.
+- **Auth key:** create one at <https://login.tailscale.com/admin/settings/keys> and pass `--tailscale-auth-key <key>` (optional `--tailscale-hostname`, `--tailscale-state-dir`). For automated key creation, see OAuth clients at <https://login.tailscale.com/admin/settings/oauth>.
+
+## Tailnet-only config page
+
+`tailnet_serve.py` serves a Tailscale-IP-only page with collapsed platform cards (Windows, mobile/QR, Unix/macOS/Linux), copies commands/QRs, and local `geosite-cn.srs`/`geoip-cn.srs` rule sets. It calls `singbox2client.py convert` per config request instead of serving a fixed file:
+
+```bash
+python3 tailnet_serve.py --bind <tailnet-ip> --host <tailnet-ip> --port <port> \
+  --config /etc/sing-box/config.json --script ./singbox2client.py \
+  --rule-sets-dir ./tailnet-serve/rule-sets
+```
+
+Rule-set URLs can also be overridden in `convert`/`generate` with `--rule-set-base-url`, `--geosite-url`, `--geoip-url`, and `--rule-set-detour direct|proxy`.
+
 ## Convert an existing server config
 
 ```bash

@@ -574,7 +574,35 @@ def build_clash_proxy(inbound: dict, host: str, tag: str) -> dict | None:
 
 # ------------------------- full config assembly -------------------------
 
-def build_singbox_client_config(outbounds: list[dict], tun: bool = False) -> dict:
+DEFAULT_RULE_SET_URLS = {
+    "geoip-cn": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+    "geosite-cn": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+}
+TAILNET_EXCLUDE_ADDRESSES = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+
+
+def _uses_tailnet_server(outbounds: list[dict]) -> bool:
+    networks = [ipaddress.ip_network(cidr) for cidr in TAILNET_EXCLUDE_ADDRESSES]
+    for outbound in outbounds:
+        host = outbound.get("server")
+        if not isinstance(host, str):
+            continue
+        try:
+            address = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            continue
+        if any(address in network for network in networks):
+            return True
+    return False
+
+
+def build_singbox_client_config(
+    outbounds: list[dict],
+    tun: bool = False,
+    rule_set_urls: dict[str, str] | None = None,
+    rule_set_detour: str | None = None,
+    auto_detect_interface: bool = True,
+) -> dict:
     tags = [o["tag"] for o in outbounds if o.get("type") not in ("direct", "block", "dns", "selector", "urltest")]
     proxy_tag = "proxy" if len(tags) > 1 else (tags[0] if tags else "direct")
     outs = []
@@ -588,18 +616,19 @@ def build_singbox_client_config(outbounds: list[dict], tun: bool = False) -> dic
     outs.extend(outbounds)
     outs.append({"type": "direct", "tag": "direct"})
     if tun:
-        inbounds = [
-            {
-                "type": "tun",
-                "tag": "tun-in",
-                "interface_name": "tun0",
-                "mtu": 1500,
-                "address": "172.19.0.1/30",
-                "auto_route": True,
-                "strict_route": True,
-                "stack": "system",
-            }
-        ]
+        tun_inbound = {
+            "type": "tun",
+            "tag": "tun-in",
+            "interface_name": "tun0",
+            "mtu": 1500,
+            "address": "172.19.0.1/30",
+            "auto_route": True,
+            "strict_route": True,
+            "stack": "system",
+        }
+        if _uses_tailnet_server(outbounds):
+            tun_inbound["route_exclude_address"] = list(TAILNET_EXCLUDE_ADDRESSES)
+        inbounds = [tun_inbound]
     else:
         inbounds = [
             {
@@ -621,42 +650,56 @@ def build_singbox_client_config(outbounds: list[dict], tun: bool = False) -> dic
         "strategy": "ipv4_only",
     }
     rule_set_client = "rule-set-http"
+    if rule_set_detour is None:
+        detour = None if rule_set_urls else proxy_tag
+    elif rule_set_detour in ("", "direct"):
+        detour = None
+    elif rule_set_detour == "proxy":
+        detour = proxy_tag
+    else:
+        detour = rule_set_detour
+    rule_set_http_client = {"tag": rule_set_client}
+    if detour:
+        rule_set_http_client["detour"] = detour
+    urls = dict(DEFAULT_RULE_SET_URLS)
+    if rule_set_urls:
+        urls.update(rule_set_urls)
+    route = {
+        "rules": [
+            {"action": "sniff"},
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"ip_is_private": True, "outbound": "direct"},
+            {"rule_set": "geosite-cn", "outbound": "direct"},
+            {"rule_set": "geoip-cn", "outbound": "direct"},
+        ],
+        "rule_set": [
+            {
+                "tag": "geoip-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": urls["geoip-cn"],
+                "http_client": rule_set_client,
+            },
+            {
+                "tag": "geosite-cn",
+                "type": "remote",
+                "format": "binary",
+                "url": urls["geosite-cn"],
+                "http_client": rule_set_client,
+            },
+        ],
+        "default_domain_resolver": "dns-cn",
+        "final": proxy_tag,
+    }
+    if auto_detect_interface:
+        route["auto_detect_interface"] = True
     return {
         "log": {"level": "info", "timestamp": True},
         "dns": dns,
-        "http_clients": [
-            {"tag": rule_set_client, "detour": proxy_tag},
-        ],
+        "http_clients": [rule_set_http_client],
         "inbounds": inbounds,
         "outbounds": outs,
-        "route": {
-            "rules": [
-                {"action": "sniff"},
-                {"protocol": "dns", "action": "hijack-dns"},
-                {"ip_is_private": True, "outbound": "direct"},
-                {"rule_set": "geosite-cn", "outbound": "direct"},
-                {"rule_set": "geoip-cn", "outbound": "direct"},
-            ],
-            "rule_set": [
-                {
-                    "tag": "geoip-cn",
-                    "type": "remote",
-                    "format": "binary",
-                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
-                    "http_client": rule_set_client,
-                },
-                {
-                    "tag": "geosite-cn",
-                    "type": "remote",
-                    "format": "binary",
-                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
-                    "http_client": rule_set_client,
-                },
-            ],
-            "default_domain_resolver": "dns-cn",
-            "auto_detect_interface": True,
-            "final": proxy_tag,
-        },
+        "route": route,
     }
 
 
@@ -1113,6 +1156,69 @@ def build_tls_config(args, interactive: bool, tag: str, server_path: Path) -> di
     return {"enabled": True, "server_name": domain, "acme": acme}
 
 
+def build_tailscale_endpoint(args, interactive: bool, server_path: Path, tag: str) -> dict:
+    if args.tailscale_state_dir:
+        state_dir = Path(args.tailscale_state_dir).expanduser()
+    else:
+        state_dir = Path(f"{_safe_filename(tag)}-tailscale-state")
+    endpoint = {
+        "type": "tailscale",
+        "tag": "tailscale",
+        "state_directory": str(state_dir),
+    }
+    if args.tailscale_hostname:
+        endpoint["hostname"] = args.tailscale_hostname
+    auth_key = args.tailscale_auth_key
+    if auth_key is not None:
+        auth_key = auth_key.strip() or None
+    elif interactive:
+        auth_key = _ask(
+            "Tailscale auth key (optional; leave blank for browser login URL)",
+            allow_blank=True,
+            interactive=True,
+        )
+        auth_key = auth_key.strip() if auth_key else None
+    if auth_key:
+        endpoint["auth_key"] = auth_key
+    return endpoint
+
+
+def _quote_command_path(path: Path) -> str:
+    text = str(path)
+    return f'"{text}"' if any(ch.isspace() for ch in text) else text
+
+
+def print_tailscale_guidance(endpoint: dict, server_path: Path) -> None:
+    print("=" * 60)
+    print("TAILSCALE ENDPOINT")
+    print("=" * 60)
+    state_dir = endpoint["state_directory"]
+    if endpoint.get("auth_key"):
+        print("Tailscale endpoint included and will authenticate automatically with the provided auth key.")
+        print(f"Tailscale state directory: {state_dir}")
+        print("Relative paths resolve from the directory where you start sing-box.")
+        print("Delete that directory to force a fresh Tailscale identity later.")
+        return
+    run_path = _quote_command_path(server_path)
+    print("The generated sing-box server config includes a Tailscale endpoint that is not authenticated yet.")
+    print("1) Start sing-box with the generated config:")
+    print(f"     sing-box run -c {run_path}")
+    print("2) Open the login URL that sing-box prints in its log:")
+    print("     Waiting for authentication: https://login.tailscale.com/a/...")
+    print("   Approve the device in your browser to grant tailnet permissions.")
+    print("   Windows: run the same command in PowerShell or Command Prompt, or use")
+    print("            the sing-box dashboard under Tools > Endpoints.")
+    print("3) The authenticated state is saved in:")
+    print(f"     {state_dir}")
+    print("   Relative paths resolve from the directory where you start sing-box.")
+    print("   Delete that directory to force a fresh Tailscale authentication later.")
+    print("To skip the browser step, create an auth key and pass it with --tailscale-auth-key:")
+    print("  https://login.tailscale.com/admin/settings/keys")
+    print("Automated key creation via OAuth client:")
+    print("  https://login.tailscale.com/admin/settings/oauth")
+    print("=" * 60)
+
+
 def build_generated_server_config(args, interactive: bool) -> tuple[dict, str]:
     protocol = args.protocol
     if protocol is None:
@@ -1176,6 +1282,8 @@ def build_generated_server_config(args, interactive: bool) -> tuple[dict, str]:
         "inbounds": [inbound],
         "outbounds": [{"type": "direct", "tag": "direct"}],
     }
+    if args.tailscale:
+        cfg["endpoints"] = [build_tailscale_endpoint(args, interactive, server_path, tag)]
     return cfg, tag
 
 
@@ -1208,6 +1316,11 @@ def add_conversion_output_args(p):
     p.add_argument("--name", default=None, help="Profile name used in SFA import link (default: hostname/config tag)")
     p.add_argument("--target", choices=["sfa", "cmfa", "all"], default="all", help="Which import QR to show (default: all)")
     p.add_argument("--tun", action="store_true", help="Include TUN inbound/settings in generated client configs")
+    p.add_argument("--rule-set-base-url", default=None, help="Serve geosite-cn.srs/geoip-cn.srs from this base URL in the sing-box client config")
+    p.add_argument("--geosite-url", default=None, help="Explicit geosite-cn rule-set URL override for the sing-box client config")
+    p.add_argument("--geoip-url", default=None, help="Explicit geoip-cn rule-set URL override for the sing-box client config")
+    p.add_argument("--rule-set-detour", choices=["direct", "proxy"], default=None, help="Outbound detour for remote rule-set downloads (default: proxy, or direct with custom URLs)")
+    p.add_argument("--no-auto-detect-interface", dest="auto_detect_interface", action="store_false", default=True, help="Do not bind client sockets to the default interface (needed when connecting through Tailscale)")
 
 
 def parse_args(argv=None):
@@ -1234,11 +1347,32 @@ def parse_generate_args(argv=None):
     p.add_argument("--acme-email", default=None, help="Optional ACME account email")
     p.add_argument("--obfs", action=argparse.BooleanOptionalAction, default=None, help="Enable Hysteria2 salamander obfs (default: yes)")
     p.add_argument("--ws-path", default=None, help="WebSocket path for --protocol vless-ws (default: random)")
+    p.add_argument("--tailscale", action="store_true", help="Add a Tailscale endpoint to the generated server config (sing-box only; Clash has no endpoints)")
+    p.add_argument("--tailscale-auth-key", default=None, help="Tailscale auth key for --tailscale (default: interactive browser login URL)")
+    p.add_argument("--tailscale-hostname", default=None, help="Tailscale node hostname for --tailscale (default: system hostname)")
+    p.add_argument("--tailscale-state-dir", default=None, help="Tailscale state directory for --tailscale (default: <server-dir>/<tag>-tailscale-state)")
     p.add_argument("--server-out", default="server.json", help="Output path for the generated server config (default: server.json)")
     p.add_argument("--force", action="store_true", help="Overwrite an existing server config file")
     p.add_argument("--yes", action="store_true", help="Accept defaults without prompting")
     add_conversion_output_args(p)
     return p.parse_args(argv)
+
+
+def _rule_set_options_from_args(args):
+    urls = {}
+    base = getattr(args, "rule_set_base_url", None)
+    if base:
+        base = base.rstrip("/")
+        urls["geosite-cn"] = f"{base}/geosite-cn.srs"
+        urls["geoip-cn"] = f"{base}/geoip-cn.srs"
+    if getattr(args, "geosite_url", None):
+        urls["geosite-cn"] = args.geosite_url
+    if getattr(args, "geoip_url", None):
+        urls["geoip-cn"] = args.geoip_url
+    detour = getattr(args, "rule_set_detour", None)
+    if detour is None and urls:
+        detour = "direct"
+    return (urls or None), detour
 
 
 def emit_clients(cfg: dict, args) -> None:
@@ -1281,7 +1415,14 @@ def emit_clients(cfg: dict, args) -> None:
         eprint(f"[warn] skipped unsupported inbound(s): {', '.join(sorted(set(skipped)))}")
 
     # B: sing-box client JSON (also needed for sing-box check)
-    sb_client = build_singbox_client_config(sb_outbounds, tun=args.tun)
+    rule_set_urls, rule_set_detour = _rule_set_options_from_args(args)
+    sb_client = build_singbox_client_config(
+        sb_outbounds,
+        tun=args.tun,
+        rule_set_urls=rule_set_urls,
+        rule_set_detour=rule_set_detour,
+        auto_detect_interface=getattr(args, "auto_detect_interface", True),
+    )
     sb_path = Path(args.singbox_out)
     sb_path.write_text(dump_json(sb_client))
     eprint(f"[ok] sing-box client config written: {sb_path}")
@@ -1401,6 +1542,8 @@ def main_generate(argv=None) -> None:
     write_text_secure(server_path, dump_json(cfg), 0o600)
     eprint(f"[ok] server config written: {server_path} (mode 0600)")
     validate_singbox_config(server_path)
+    if args.tailscale:
+        print_tailscale_guidance(cfg["endpoints"][0], server_path)
     if args.name is None:
         args.name = tag
     emit_clients(cfg, args)
