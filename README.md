@@ -26,8 +26,8 @@ Adds a `tailscale` endpoint to the generated `server.json` using a relative stat
 `tailnet_serve.py` serves a Tailscale-IP-only page with collapsed platform cards (Windows, mobile/QR, Unix/macOS/Linux), copies commands/QRs, and local `geosite-cn.srs`/`geoip-cn.srs` rule sets. It calls `singbox2client.py convert` per config request instead of serving a fixed file:
 
 ```bash
-python3 tailnet_serve.py --bind <tailnet-ip> --host <tailnet-ip> --port <port> \
-  --config /etc/sing-box/config.json --script ./singbox2client.py \
+tailnet-serve --bind <tailnet-ip> --host <tailnet-ip> --port <port> \
+  --config /etc/sing-box/config.json \
   --rule-sets-dir ./tailnet-serve/rule-sets
 ```
 
@@ -45,8 +45,11 @@ singbox2client convert server.json
 ## Install
 
 ```bash
+mkdir -p ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/dbdo00/singbox2client/master/singbox2client.py -o ~/.local/bin/singbox2client
-chmod +x ~/.local/bin/singbox2client
+curl -fsSL https://raw.githubusercontent.com/dbdo00/singbox2client/master/tailnet_serve.py -o ~/.local/bin/tailnet-serve
+chmod +x ~/.local/bin/singbox2client ~/.local/bin/tailnet-serve
+ln -sf singbox2client ~/.local/bin/singbox2client.py
 ```
 
 Requires Python 3 and: `pip install qrcode pyyaml`. Reality key generation and self-signed certificates use `cryptography` (or `pynacl`/`sing-box`/`openssl` fallbacks); install with `pip install cryptography` for the smoothest experience.
@@ -54,5 +57,5 @@ Requires Python 3 and: `pip install qrcode pyyaml`. Reality key generation and s
 ## Uninstall
 
 ```bash
-rm -f ~/.local/bin/singbox2client
+rm -f ~/.local/bin/singbox2client ~/.local/bin/singbox2client.py ~/.local/bin/tailnet-serve
 ```
