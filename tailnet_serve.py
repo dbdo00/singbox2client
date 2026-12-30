@@ -243,17 +243,9 @@ def render_page(state) -> str:
         f'<figure><figcaption>Clash Meta (CMFA)</figcaption>{qr_svg(clash_url)}</figure>'
         "</div>"
         '<div class="qr-grid tun-qrs">'
-        f'<figure><figcaption>sing-box (SFA, TUN) — Step 2</figcaption>{qr_svg(sfa_tun_link)}</figure>'
+        f'<figure><figcaption>sing-box (SFA, TUN)</figcaption>{qr_svg(sfa_tun_link)}</figure>'
         f'<figure><figcaption>Clash Meta (CMFA, TUN)</figcaption>{qr_svg(clash_tun_url)}</figure>'
         "</div>"
-        '<p class="hint"><strong>sing-box (SFA) two-step bootstrap:</strong><br>'
-        "Step 1 (Bootstrap, non-TUN): scan the Step 1 SFA QR. To download the config the phone must reach this page "
-        "(open the Tailscale app on cellular/wifi first). Start the profile for ~60 seconds: sing-box joins the tailnet "
-        "itself (embedded Tailscale endpoint) while rule sets download through the phone's existing Tailscale VPN, "
-        "avoiding a startup race before the embedded endpoint is ready. This populates the shared persistent cache.<br>"
-        "Step 2 (TUN): enable <em>TUN mode</em> above, scan the Step 2 SFA QR and switch to it. Rule sets load from the "
-        "same persistent cache, and tailnet routes (100.64.0.0/10) stay inside sing-box so you can disconnect the "
-        "Tailscale app.</p>"
     )
 
     unix_body = (
