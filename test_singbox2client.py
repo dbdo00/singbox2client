@@ -846,7 +846,7 @@ class TailnetServeTests(unittest.TestCase):
 
         self.assertEqual(boot["outbounds"][0]["server"], "100.64.0.1")
         self.assertEqual(boot["outbounds"][0]["detour"], "ts-ep")
-        self.assertEqual(boot["http_clients"][0]["detour"], "ts-ep")
+        self.assertNotIn("detour", boot["http_clients"][0])
         self.assertEqual(tun["http_clients"][0]["detour"], "ts-ep")
 
         # Shared persistent rule-set cache and identical remote rule-set URLs/tags.

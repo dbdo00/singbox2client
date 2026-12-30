@@ -249,8 +249,8 @@ def render_page(state) -> str:
         '<p class="hint"><strong>sing-box (SFA) two-step bootstrap:</strong><br>'
         "Step 1 (Bootstrap, non-TUN): scan the Step 1 SFA QR. To download the config the phone must reach this page "
         "(open the Tailscale app on cellular/wifi first). Start the profile for ~60 seconds: sing-box joins the tailnet "
-        "itself (embedded Tailscale endpoint, no Tailscale app VPN needed afterwards) and downloads geosite/geoip rule "
-        "sets into the shared persistent cache.<br>"
+        "itself (embedded Tailscale endpoint) while rule sets download through the phone's existing Tailscale VPN, "
+        "avoiding a startup race before the embedded endpoint is ready. This populates the shared persistent cache.<br>"
         "Step 2 (TUN): enable <em>TUN mode</em> above, scan the Step 2 SFA QR and switch to it. Rule sets load from the "
         "same persistent cache, and tailnet routes (100.64.0.0/10) stay inside sing-box so you can disconnect the "
         "Tailscale app.</p>"
@@ -563,29 +563,7 @@ class Handler(BaseHTTPRequestHandler):
         is_singbox = kind.startswith("singbox")
         base_rules = f"http://{url_host(state.host)}:{state.port}{state.prefix}/rule-sets"
         env = None
-        if is_singbox:
-            if state.minter is None:
-                self._send(
-                    503,
-                    b"Tailscale OAuth key minter is not configured on this server\n",
-                    "text/plain; charset=utf-8",
-                )
-                return
-            try:
-                auth_key = state.minter.mint_auth_key()
-            except Exception as ex:
-                # Do not leak tokens/keys in error details; only log the exception type/message safely.
-                eprint(f"[serve] Tailscale auth key mint failed ({type(ex).__name__}): {ex}")
-                self._send(
-                    502,
-                    b"failed to mint Tailscale auth key; check server OAuth settings\n",
-                    "text/plain; charset=utf-8",
-                )
-                return
-            suffix = "tun" if kind.endswith("-tun") else "bootstrap"
-            state_dir = f"{state.client_ts_state_dir.rstrip('/')}-{suffix}"
-            hostname = _tailscale_hostname(f"{state.name}-{suffix}")
-            env = dict(os.environ, **{CLIENT_TS_AUTH_KEY_ENV: auth_key})
+        env = None
         eprint(f"[serve] generating fresh {kind} config via {state.script_path}")
         with tempfile.TemporaryDirectory(prefix="tailnet-serve-") as td:
             sb_path = Path(td) / "client-singbox.json"
@@ -595,26 +573,18 @@ class Handler(BaseHTTPRequestHandler):
                 str(state.script_path),
                 "convert",
                 str(state.config_path),
-                "--host",
-                state.host,
                 "--rule-set-base-url",
                 base_rules,
                 "--rule-set-detour",
-                "ts-ep" if is_singbox else "direct",
-                "--no-auto-detect-interface",
+                "direct",
                 "--singbox-out",
                 str(sb_path),
                 "--clash-out",
                 str(clash_path),
                 "--no-serve",
             ]
-            if is_singbox:
+            if is_singbox and state.rule_set_cache_file:
                 cmd.extend([
-                    "--client-tailscale",
-                    "--client-tailscale-state-dir",
-                    state_dir,
-                    "--client-tailscale-hostname",
-                    hostname,
                     "--rule-set-cache-file",
                     state.rule_set_cache_file,
                 ])
@@ -713,15 +683,6 @@ def main(argv=None):
     if not 1 <= args.port <= 65535:
         raise SystemExit(f"[error] invalid port: {args.port}")
     tags = [t.strip() for t in (args.tailscale_tags or "").split(",") if t.strip()]
-    if not args.tailscale_oauth_client_id or not args.tailscale_oauth_client_secret or not tags:
-        raise SystemExit(
-            "[error] Tailscale OAuth credentials and tags are required to mint client auth keys:\n"
-            "  set --tailscale-oauth-client-id (or TS_OAUTH_CLIENT_ID),\n"
-            "      --tailscale-oauth-client-secret (or TS_OAUTH_CLIENT_SECRET),\n"
-            "      --tailscale-tags tag:phone (or TS_TAGS).\n"
-            "Create an OAuth client with auth_keys scope at https://login.tailscale.com/admin/settings/oauth\n"
-            "and add the tag to tagOwners in your tailnet ACL policy."
-        )
     if args.tailscale_key_expiry_seconds < 60:
         raise SystemExit("[error] --tailscale-key-expiry-seconds must be >= 60")
     rule_sets_dir = Path(args.rule_sets_dir).expanduser()
