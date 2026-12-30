@@ -31,6 +31,8 @@ python3 tailnet_serve.py --bind <tailnet-ip> --host <tailnet-ip> --port <port> \
   --rule-sets-dir ./tailnet-serve/rule-sets
 ```
 
+You can pre-populate the folder specified by `--rule-sets-dir` or let the server download them automatically at startup.
+
 Rule-set URLs can also be overridden in `convert`/`generate` with `--rule-set-base-url`, `--geosite-url`, `--geoip-url`, and `--rule-set-detour direct|proxy`.
 
 ## Convert an existing server config
