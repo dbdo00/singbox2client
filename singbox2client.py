@@ -604,6 +604,30 @@ def _normalize_ipv6_address(address: str) -> str:
         raise ValueError("must be a valid IPv6 address") from exc
 
 
+def detect_public_ipv6() -> str | None:
+    """Detect a global unicast public IPv6 address on the local host, if any."""
+    try:
+        out = subprocess.check_output(
+            ["ip", "-6", "-o", "addr", "show", "scope", "global"],
+            text=True,
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            for token in line.split():
+                if "/" in token:
+                    addr_str = token.split("/", 1)[0]
+                    try:
+                        addr = ipaddress.IPv6Address(addr_str)
+                    except ValueError:
+                        continue
+                    if addr.is_global and not addr.is_private:
+                        return str(addr)
+    except Exception:
+        pass
+    return None
+
+
 def build_singbox_client_config(
     outbounds: list[dict],
     tun: bool = False,
@@ -630,7 +654,7 @@ def build_singbox_client_config(
         tun_inbound = {
             "type": "tun",
             "tag": "tun-in",
-            "address": "172.19.0.1/30",
+            "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
             "auto_route": True,
             "strict_route": True,
         }
@@ -652,6 +676,7 @@ def build_singbox_client_config(
             {"type": "https", "tag": "dns-remote", "detour": proxy_tag, "server": "1.1.1.1", "path": "/dns-query"},
         ],
         "rules": [
+            {"domain_suffix": ["google.com"], "server": "dns-remote", "strategy": "ipv6_only"},
             {"rule_set": "geosite-cn", "server": "dns-cn"},
         ],
         "final": "dns-remote",
