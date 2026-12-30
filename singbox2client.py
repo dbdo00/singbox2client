@@ -579,21 +579,31 @@ DEFAULT_RULE_SET_URLS = {
     "geosite-cn": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
 }
 TAILNET_EXCLUDE_ADDRESSES = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+CLIENT_TAILSCALE_TAG = "ts-ep"
+CLIENT_TS_AUTH_KEY_ENV = "SINGBOX2CLIENT_TS_AUTH_KEY"
+GOOGLE_IPV6_OVERRIDE_ENV = "SINGBOX2CLIENT_GOOGLE_IPV6_OVERRIDE"
+
+
+def _is_tailnet_address(host: str) -> bool:
+    if not isinstance(host, str):
+        return False
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    networks = [ipaddress.ip_network(cidr) for cidr in TAILNET_EXCLUDE_ADDRESSES]
+    return any(address in network for network in networks)
 
 
 def _uses_tailnet_server(outbounds: list[dict]) -> bool:
-    networks = [ipaddress.ip_network(cidr) for cidr in TAILNET_EXCLUDE_ADDRESSES]
-    for outbound in outbounds:
-        host = outbound.get("server")
-        if not isinstance(host, str):
-            continue
-        try:
-            address = ipaddress.ip_address(host.strip("[]"))
-        except ValueError:
-            continue
-        if any(address in network for network in networks):
-            return True
-    return False
+    return any(_is_tailnet_address(outbound.get("server")) for outbound in outbounds)
+
+
+def _normalize_ipv6_address(address: str) -> str:
+    try:
+        return str(ipaddress.IPv6Address(address))
+    except ipaddress.AddressValueError as exc:
+        raise ValueError("must be a valid IPv6 address") from exc
 
 
 def build_singbox_client_config(
@@ -602,7 +612,11 @@ def build_singbox_client_config(
     rule_set_urls: dict[str, str] | None = None,
     rule_set_detour: str | None = None,
     auto_detect_interface: bool = True,
+    client_tailscale: dict | None = None,
+    rule_set_cache_file: str | None = None,
+    google_ipv6_override: str | None = None,
 ) -> dict:
+    ts_tag = (client_tailscale or {}).get("tag") or CLIENT_TAILSCALE_TAG
     tags = [o["tag"] for o in outbounds if o.get("type") not in ("direct", "block", "dns", "selector", "urltest")]
     proxy_tag = "proxy" if len(tags) > 1 else (tags[0] if tags else "direct")
     outs = []
@@ -613,7 +627,12 @@ def build_singbox_client_config(
             "outbounds": tags,
             "default": tags[0],
         })
-    outs.extend(outbounds)
+    for outbound in outbounds:
+        out = dict(outbound)
+        if client_tailscale and _is_tailnet_address(out.get("server")):
+            # Proxy server lives on the tailnet: dial through the embedded tailscale endpoint.
+            out["detour"] = ts_tag
+        outs.append(out)
     outs.append({"type": "direct", "tag": "direct"})
     if tun:
         tun_inbound = {
@@ -626,7 +645,7 @@ def build_singbox_client_config(
             "strict_route": True,
             "stack": "system",
         }
-        if _uses_tailnet_server(outbounds):
+        if _uses_tailnet_server(outbounds) and not client_tailscale:
             tun_inbound["route_exclude_address"] = list(TAILNET_EXCLUDE_ADDRESSES)
         inbounds = [tun_inbound]
     else:
@@ -664,14 +683,32 @@ def build_singbox_client_config(
     urls = dict(DEFAULT_RULE_SET_URLS)
     if rule_set_urls:
         urls.update(rule_set_urls)
+    route_rules = [
+        {"action": "sniff"},
+        {"protocol": "dns", "action": "hijack-dns"},
+    ]
+    if tun and google_ipv6_override:
+        # Keep this after hijack-dns and before direct CN rules.
+        route_rules.append({
+            "domain_suffix": ["google.com"],
+            "action": "route",
+            "outbound": proxy_tag,
+            "override_address": _normalize_ipv6_address(google_ipv6_override),
+        })
+    if client_tailscale:
+        # Route tailnet ranges (incl. ULA fd7a:... which matches ip_is_private) via embedded tailnet.
+        route_rules.append({
+            "ip_cidr": list(TAILNET_EXCLUDE_ADDRESSES),
+            "action": "route",
+            "outbound": ts_tag,
+        })
+    route_rules.extend([
+        {"ip_is_private": True, "outbound": "direct"},
+        {"rule_set": "geosite-cn", "outbound": "direct"},
+        {"rule_set": "geoip-cn", "outbound": "direct"},
+    ])
     route = {
-        "rules": [
-            {"action": "sniff"},
-            {"protocol": "dns", "action": "hijack-dns"},
-            {"ip_is_private": True, "outbound": "direct"},
-            {"rule_set": "geosite-cn", "outbound": "direct"},
-            {"rule_set": "geoip-cn", "outbound": "direct"},
-        ],
+        "rules": route_rules,
         "rule_set": [
             {
                 "tag": "geoip-cn",
@@ -693,7 +730,7 @@ def build_singbox_client_config(
     }
     if auto_detect_interface:
         route["auto_detect_interface"] = True
-    return {
+    cfg = {
         "log": {"level": "info", "timestamp": True},
         "dns": dns,
         "http_clients": [rule_set_http_client],
@@ -701,6 +738,21 @@ def build_singbox_client_config(
         "outbounds": outs,
         "route": route,
     }
+    if client_tailscale:
+        endpoint = {
+            "type": "tailscale",
+            "tag": ts_tag,
+            "state_directory": client_tailscale["state_directory"],
+            "ephemeral": False,
+        }
+        if client_tailscale.get("hostname"):
+            endpoint["hostname"] = client_tailscale["hostname"]
+        if client_tailscale.get("auth_key"):
+            endpoint["auth_key"] = client_tailscale["auth_key"]
+        cfg["endpoints"] = [endpoint]
+    if rule_set_cache_file:
+        cfg["experimental"] = {"cache_file": {"enabled": True, "path": rule_set_cache_file}}
+    return cfg
 
 
 def build_clash_config(proxies: list[dict], tun: bool = False) -> dict:
@@ -1319,8 +1371,14 @@ def add_conversion_output_args(p):
     p.add_argument("--rule-set-base-url", default=None, help="Serve geosite-cn.srs/geoip-cn.srs from this base URL in the sing-box client config")
     p.add_argument("--geosite-url", default=None, help="Explicit geosite-cn rule-set URL override for the sing-box client config")
     p.add_argument("--geoip-url", default=None, help="Explicit geoip-cn rule-set URL override for the sing-box client config")
-    p.add_argument("--rule-set-detour", choices=["direct", "proxy"], default=None, help="Outbound detour for remote rule-set downloads (default: proxy, or direct with custom URLs)")
+    p.add_argument("--rule-set-detour", choices=["direct", "proxy", CLIENT_TAILSCALE_TAG], default=None, help="Outbound detour for remote rule-set downloads (default: proxy, or direct with custom URLs; ts-ep uses the embedded client Tailscale endpoint)")
+    p.add_argument("--google-ipv6-override", default=os.environ.get(GOOGLE_IPV6_OVERRIDE_ENV), help=f"IPv6 address to override google.com to in TUN configs (default: ${GOOGLE_IPV6_OVERRIDE_ENV}; omitted means disabled)")
     p.add_argument("--no-auto-detect-interface", dest="auto_detect_interface", action="store_false", default=True, help="Do not bind client sockets to the default interface (needed when connecting through Tailscale)")
+    p.add_argument("--client-tailscale", action="store_true", help="Embed a Tailscale endpoint (ts-ep) in the sing-box client so the phone joins the tailnet itself (sing-box only)")
+    p.add_argument("--client-tailscale-auth-key", default=None, help=f"Tailscale auth key for the client endpoint (default: ${CLIENT_TS_AUTH_KEY_ENV}, or interactive login URL when omitted)")
+    p.add_argument("--client-tailscale-hostname", default=None, help="Tailscale node hostname for the client endpoint")
+    p.add_argument("--client-tailscale-state-dir", default=None, help="Tailscale state directory for the client endpoint (relative paths use the app's working dir; default: client-tailscale-state)")
+    p.add_argument("--rule-set-cache-file", default=None, help="Enable experimental.cache_file at this path so remote rule sets persist on disk (use the same path in non-TUN bootstrap and TUN profiles to share the cache)")
 
 
 def parse_args(argv=None):
@@ -1416,12 +1474,37 @@ def emit_clients(cfg: dict, args) -> None:
 
     # B: sing-box client JSON (also needed for sing-box check)
     rule_set_urls, rule_set_detour = _rule_set_options_from_args(args)
+    client_auth_key = getattr(args, "client_tailscale_auth_key", None) or os.environ.get(CLIENT_TS_AUTH_KEY_ENV)
+    if client_auth_key:
+        client_auth_key = client_auth_key.strip() or None
+    client_tailscale_enabled = bool(getattr(args, "client_tailscale", False) or client_auth_key)
+    client_tailscale = None
+    if rule_set_detour == CLIENT_TAILSCALE_TAG and not client_tailscale_enabled:
+        raise SystemExit(f"[error] --rule-set-detour {CLIENT_TAILSCALE_TAG} requires --client-tailscale or ${CLIENT_TS_AUTH_KEY_ENV}")
+    if client_tailscale_enabled:
+        client_tailscale = {
+            "tag": CLIENT_TAILSCALE_TAG,
+            "state_directory": getattr(args, "client_tailscale_state_dir", None) or "client-tailscale-state",
+        }
+        if client_auth_key:
+            client_tailscale["auth_key"] = client_auth_key
+        if getattr(args, "client_tailscale_hostname", None):
+            client_tailscale["hostname"] = args.client_tailscale_hostname
+    google_ipv6_override = getattr(args, "google_ipv6_override", None)
+    if google_ipv6_override:
+        try:
+            google_ipv6_override = _normalize_ipv6_address(google_ipv6_override)
+        except ValueError as exc:
+            raise SystemExit(f"[error] --google-ipv6-override: {exc}") from exc
     sb_client = build_singbox_client_config(
         sb_outbounds,
         tun=args.tun,
         rule_set_urls=rule_set_urls,
         rule_set_detour=rule_set_detour,
         auto_detect_interface=getattr(args, "auto_detect_interface", True),
+        client_tailscale=client_tailscale,
+        rule_set_cache_file=getattr(args, "rule_set_cache_file", None),
+        google_ipv6_override=google_ipv6_override,
     )
     sb_path = Path(args.singbox_out)
     sb_path.write_text(dump_json(sb_client))

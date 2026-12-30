@@ -12,14 +12,20 @@ import html
 import ipaddress
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
+
+TAILSCALE_API_BASE = "https://api.tailscale.com/api/v2"
+CLIENT_TS_AUTH_KEY_ENV = "SINGBOX2CLIENT_TS_AUTH_KEY"
 
 TAILNET_RANGE = ipaddress.ip_network("100.64.0.0/10")
 RULE_SET_FILES = {
@@ -233,13 +239,21 @@ def render_page(state) -> str:
 
     mobile_body = (
         '<div class="qr-grid mixed-qrs">'
-        f'<figure><figcaption>sing-box (SFA)</figcaption>{qr_svg(sfa_link)}</figure>'
+        f'<figure><figcaption>sing-box (SFA) — Step 1: Bootstrap</figcaption>{qr_svg(sfa_link)}</figure>'
         f'<figure><figcaption>Clash Meta (CMFA)</figcaption>{qr_svg(clash_url)}</figure>'
         "</div>"
         '<div class="qr-grid tun-qrs">'
-        f'<figure><figcaption>sing-box (SFA, TUN)</figcaption>{qr_svg(sfa_tun_link)}</figure>'
+        f'<figure><figcaption>sing-box (SFA, TUN) — Step 2</figcaption>{qr_svg(sfa_tun_link)}</figure>'
         f'<figure><figcaption>Clash Meta (CMFA, TUN)</figcaption>{qr_svg(clash_tun_url)}</figure>'
         "</div>"
+        '<p class="hint"><strong>sing-box (SFA) two-step bootstrap:</strong><br>'
+        "Step 1 (Bootstrap, non-TUN): scan the Step 1 SFA QR. To download the config the phone must reach this page "
+        "(open the Tailscale app on cellular/wifi first). Start the profile for ~60 seconds: sing-box joins the tailnet "
+        "itself (embedded Tailscale endpoint, no Tailscale app VPN needed afterwards) and downloads geosite/geoip rule "
+        "sets into the shared persistent cache.<br>"
+        "Step 2 (TUN): enable <em>TUN mode</em> above, scan the Step 2 SFA QR and switch to it. Rule sets load from the "
+        "same persistent cache, and tailnet routes (100.64.0.0/10) stay inside sing-box so you can disconnect the "
+        "Tailscale app.</p>"
     )
 
     unix_body = (
@@ -397,8 +411,86 @@ document.querySelectorAll(".copy-btn").forEach(function (btn) {{
 """
 
 
+def _tailscale_hostname(label: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", (label or "").lower()).strip("-")
+    return (cleaned or "singbox-client")[:63].strip("-")
+
+
+class TailscaleKeyMinter:
+    """Mints short-lived, single-use, non-ephemeral Tailscale auth keys via an OAuth client."""
+
+    def __init__(self, client_id: str, client_secret: str, tags: list[str],
+                 expiry_seconds: int = 1800, api_base: str = TAILSCALE_API_BASE):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.tags = list(tags)
+        self.expiry_seconds = int(expiry_seconds)
+        self.api_base = api_base.rstrip("/")
+        self._token = None
+        self._token_expires_at = 0.0
+        self._lock = threading.Lock()
+
+    def _get_oauth_token(self) -> str:
+        now = time.time()
+        if self._token and now < self._token_expires_at:
+            return self._token
+        form = urlencode({
+            "grant_type": "client_credentials",
+            "client_id": self.client_id,
+            "client_secret": self.client_secret,
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.api_base}/oauth/token",
+            data=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        token = data.get("access_token")
+        if not token:
+            raise RuntimeError("Tailscale OAuth response missing access_token")
+        expires_in = int(data.get("expires_in", 3600))
+        self._token = token
+        self._token_expires_at = now + max(60, expires_in - 120)
+        return token
+
+    def mint_auth_key(self) -> str:
+        with self._lock:
+            token = self._get_oauth_token()
+            payload = {
+                "capabilities": {
+                    "devices": {
+                        "create": {
+                            "reusable": False,
+                            "ephemeral": False,
+                            "preauthorized": True,
+                            "tags": self.tags,
+                        }
+                    }
+                },
+                "expirySeconds": self.expiry_seconds,
+            }
+            req = urllib.request.Request(
+                f"{self.api_base}/tailnet/-/keys",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            key = data.get("key")
+            if not key:
+                raise RuntimeError("Tailscale keys response missing key")
+            return key
+
+
 class TailnetState:
-    def __init__(self, args, rule_set_paths):
+    def __init__(self, args, rule_set_paths, minter=None):
         self.token = args.token
         self.bind = args.bind
         self.host = args.host
@@ -407,6 +499,9 @@ class TailnetState:
         self.script_path = Path(args.script).expanduser()
         self.rule_sets = rule_set_paths
         self.name = args.name
+        self.minter = minter
+        self.client_ts_state_dir = getattr(args, "client_tailscale_state_dir", None) or "s2c-ts"
+        self.rule_set_cache_file = getattr(args, "rule_set_cache_file", None) or "s2c-rules-cache.db"
 
     @property
     def prefix(self) -> str:
@@ -465,7 +560,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_generated(self, kind: str):
         state: TailnetState = self.server.state
+        is_singbox = kind.startswith("singbox")
         base_rules = f"http://{url_host(state.host)}:{state.port}{state.prefix}/rule-sets"
+        env = None
+        if is_singbox:
+            if state.minter is None:
+                self._send(
+                    503,
+                    b"Tailscale OAuth key minter is not configured on this server\n",
+                    "text/plain; charset=utf-8",
+                )
+                return
+            try:
+                auth_key = state.minter.mint_auth_key()
+            except Exception as ex:
+                # Do not leak tokens/keys in error details; only log the exception type/message safely.
+                eprint(f"[serve] Tailscale auth key mint failed ({type(ex).__name__}): {ex}")
+                self._send(
+                    502,
+                    b"failed to mint Tailscale auth key; check server OAuth settings\n",
+                    "text/plain; charset=utf-8",
+                )
+                return
+            suffix = "tun" if kind.endswith("-tun") else "bootstrap"
+            state_dir = f"{state.client_ts_state_dir.rstrip('/')}-{suffix}"
+            hostname = _tailscale_hostname(f"{state.name}-{suffix}")
+            env = dict(os.environ, **{CLIENT_TS_AUTH_KEY_ENV: auth_key})
         eprint(f"[serve] generating fresh {kind} config via {state.script_path}")
         with tempfile.TemporaryDirectory(prefix="tailnet-serve-") as td:
             sb_path = Path(td) / "client-singbox.json"
@@ -480,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
                 "--rule-set-base-url",
                 base_rules,
                 "--rule-set-detour",
-                "direct",
+                "ts-ep" if is_singbox else "direct",
                 "--no-auto-detect-interface",
                 "--singbox-out",
                 str(sb_path),
@@ -488,9 +608,19 @@ class Handler(BaseHTTPRequestHandler):
                 str(clash_path),
                 "--no-serve",
             ]
+            if is_singbox:
+                cmd.extend([
+                    "--client-tailscale",
+                    "--client-tailscale-state-dir",
+                    state_dir,
+                    "--client-tailscale-hostname",
+                    hostname,
+                    "--rule-set-cache-file",
+                    state.rule_set_cache_file,
+                ])
             if kind.endswith("-tun"):
                 cmd.append("--tun")
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=90, env=env)
             if result.returncode != 0:
                 detail = (result.stderr or result.stdout).strip()
                 eprint(f"[serve] generation failed: {detail}")
@@ -541,6 +671,37 @@ def parse_args(argv=None):
     )
     p.add_argument("--token", default=None, help="URL token (default: read/create <rule-sets-parent>/token)")
     p.add_argument("--name", default="singbox", help="Profile name in SFA import link")
+    p.add_argument(
+        "--tailscale-oauth-client-id",
+        default=os.environ.get("TS_OAUTH_CLIENT_ID"),
+        help="Tailscale OAuth client ID with auth_keys scope (env: TS_OAUTH_CLIENT_ID)",
+    )
+    p.add_argument(
+        "--tailscale-oauth-client-secret",
+        default=os.environ.get("TS_OAUTH_CLIENT_SECRET"),
+        help="Tailscale OAuth client secret (env: TS_OAUTH_CLIENT_SECRET)",
+    )
+    p.add_argument(
+        "--tailscale-tags",
+        default=os.environ.get("TS_TAGS"),
+        help="Comma-separated ACL tags for minted devices, e.g. tag:phone (env: TS_TAGS; tags must be in tagOwners)",
+    )
+    p.add_argument(
+        "--tailscale-key-expiry-seconds",
+        type=int,
+        default=1800,
+        help="Lifetime of minted single-use auth keys for joining the tailnet (default: 1800s)",
+    )
+    p.add_argument(
+        "--client-tailscale-state-dir",
+        default="s2c-ts",
+        help="Base Tailscale state directory for client endpoints (-bootstrap/-tun appended; default: s2c-ts)",
+    )
+    p.add_argument(
+        "--rule-set-cache-file",
+        default="s2c-rules-cache.db",
+        help="Shared client experimental.cache_file path for persisted rule sets (default: s2c-rules-cache.db)",
+    )
     return p.parse_args(argv)
 
 
@@ -551,6 +712,18 @@ def main(argv=None):
     check_private_bind(args.host, "--host")
     if not 1 <= args.port <= 65535:
         raise SystemExit(f"[error] invalid port: {args.port}")
+    tags = [t.strip() for t in (args.tailscale_tags or "").split(",") if t.strip()]
+    if not args.tailscale_oauth_client_id or not args.tailscale_oauth_client_secret or not tags:
+        raise SystemExit(
+            "[error] Tailscale OAuth credentials and tags are required to mint client auth keys:\n"
+            "  set --tailscale-oauth-client-id (or TS_OAUTH_CLIENT_ID),\n"
+            "      --tailscale-oauth-client-secret (or TS_OAUTH_CLIENT_SECRET),\n"
+            "      --tailscale-tags tag:phone (or TS_TAGS).\n"
+            "Create an OAuth client with auth_keys scope at https://login.tailscale.com/admin/settings/oauth\n"
+            "and add the tag to tagOwners in your tailnet ACL policy."
+        )
+    if args.tailscale_key_expiry_seconds < 60:
+        raise SystemExit("[error] --tailscale-key-expiry-seconds must be >= 60")
     rule_sets_dir = Path(args.rule_sets_dir).expanduser()
     token_path = rule_sets_dir.parent / "token"
     if args.token is None:
@@ -581,7 +754,13 @@ def main(argv=None):
         raise SystemExit(f"[error] invalid server config JSON {config_path}: {ex}")
 
     rule_set_paths = ensure_rule_sets(rule_sets_dir)
-    state = TailnetState(args, rule_set_paths)
+    minter = TailscaleKeyMinter(
+        client_id=args.tailscale_oauth_client_id,
+        client_secret=args.tailscale_oauth_client_secret,
+        tags=tags,
+        expiry_seconds=args.tailscale_key_expiry_seconds,
+    )
+    state = TailnetState(args, rule_set_paths, minter=minter)
     httpd = Server((args.bind, args.port), Handler)
     httpd.state = state
     page_url = f"http://{url_host(args.host)}:{args.port}/{args.token}/"

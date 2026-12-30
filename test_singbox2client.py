@@ -6,11 +6,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "singbox2client.py"
@@ -95,6 +99,69 @@ class ClientConfigTests(unittest.TestCase):
         cfg = self._build([ob("node-a"), ob("node-b")])
         self._assert_config(cfg, "proxy")
         self.assertEqual(cfg["route"]["final"], "proxy")
+
+    def test_tun_google_ipv6_override_rule(self):
+        def ob(tag):
+            return {
+                "type": "vless",
+                "tag": tag,
+                "server": "203.0.113.10",
+                "server_port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+                "tls": {"enabled": True},
+            }
+
+        google_ipv6 = "2001:db8::1234"
+        expected_rule_base = {
+            "domain_suffix": ["google.com"],
+            "action": "route",
+            "override_address": google_ipv6,
+        }
+
+        for outbounds, expected_tag in (
+            ([ob("vless-reality")], "vless-reality"),
+            ([ob("node-a"), ob("node-b")], "proxy"),
+        ):
+            with self.subTest(tags=[o["tag"] for o in outbounds]):
+                cfg = sbc.build_singbox_client_config(
+                    outbounds, tun=True, google_ipv6_override=google_ipv6,
+                )
+                rules = cfg["route"]["rules"]
+                expected_rule = dict(expected_rule_base, outbound=expected_tag)
+                self.assertEqual(
+                    rules[:2],
+                    [{"action": "sniff"}, {"protocol": "dns", "action": "hijack-dns"}],
+                )
+                self.assertEqual(rules[2], expected_rule)
+                self.assertEqual(rules[3:], [
+                    {"ip_is_private": True, "outbound": "direct"},
+                    {"rule_set": "geosite-cn", "outbound": "direct"},
+                    {"rule_set": "geoip-cn", "outbound": "direct"},
+                ])
+
+        mixed_cfg = sbc.build_singbox_client_config(
+            [ob("vless-reality")], tun=False, google_ipv6_override=google_ipv6,
+        )
+        self.assertFalse(any("override_address" in r for r in mixed_cfg["route"]["rules"]))
+
+        tun_cfg_without_override = sbc.build_singbox_client_config(
+            [ob("vless-reality")], tun=True,
+        )
+        self.assertFalse(any("override_address" in r for r in tun_cfg_without_override["route"]["rules"]))
+
+    def test_google_ipv6_override_must_be_valid_ipv6(self):
+        outbound = {
+            "type": "vless",
+            "tag": "vless-reality",
+            "server": "203.0.113.10",
+            "server_port": 443,
+            "uuid": "11111111-1111-4111-8111-111111111111",
+            "tls": {"enabled": True},
+        }
+        with self.assertRaisesRegex(ValueError, "valid IPv6 address"):
+            sbc.build_singbox_client_config(
+                [outbound], tun=True, google_ipv6_override="not-an-ip",
+            )
 
     def test_custom_rule_set_urls_use_direct_download_by_default(self):
         outbounds = [
@@ -366,6 +433,189 @@ class TailscaleEndpointTests(unittest.TestCase):
         )
 
 
+class ClientTailscaleTests(unittest.TestCase):
+    def _outbounds(self):
+        return [
+            {
+                "type": "vless",
+                "tag": "ts-node",
+                "server": "100.64.0.5",
+                "server_port": 443,
+                "uuid": "11111111-1111-4111-8111-111111111111",
+            },
+            {
+                "type": "vless",
+                "tag": "public-node",
+                "server": "203.0.113.10",
+                "server_port": 443,
+                "uuid": "22222222-2222-4222-8222-222222222222",
+            },
+        ]
+
+    def test_client_tailscale_builder_bootstrap_and_tun_share_cache(self):
+        outbounds = self._outbounds()
+        urls = {
+            "geosite-cn": "http://100.64.0.1:65530/tok/rule-sets/geosite-cn.srs",
+            "geoip-cn": "http://100.64.0.1:65530/tok/rule-sets/geoip-cn.srs",
+        }
+        cfgs = {}
+        for tun, suffix in ((False, "bootstrap"), (True, "tun")):
+            with self.subTest(tun=tun):
+                cfg = sbc.build_singbox_client_config(
+                    outbounds,
+                    tun=tun,
+                    rule_set_urls=urls,
+                    rule_set_detour="ts-ep",
+                    client_tailscale={
+                        "tag": "ts-ep",
+                        "state_directory": f"s2c-ts-{suffix}",
+                        "hostname": f"phone-{suffix}",
+                        "auth_key": "tskey-auth-unit-test",
+                    },
+                    rule_set_cache_file="s2c-rules-cache.db",
+                )
+                cfgs[tun] = cfg
+                ep = cfg["endpoints"][0]
+                self.assertEqual(ep["type"], "tailscale")
+                self.assertEqual(ep["tag"], "ts-ep")
+                self.assertEqual(ep["state_directory"], f"s2c-ts-{suffix}")
+                self.assertEqual(ep["hostname"], f"phone-{suffix}")
+                self.assertEqual(ep["auth_key"], "tskey-auth-unit-test")
+                self.assertFalse(ep["ephemeral"])
+                self.assertNotIn("detour", ep)
+                self.assertEqual(
+                    cfg["experimental"]["cache_file"],
+                    {"enabled": True, "path": "s2c-rules-cache.db"},
+                )
+                self.assertNotIn("cache_id", cfg["experimental"]["cache_file"])
+
+                obs = {o["tag"]: o for o in cfg["outbounds"] if "tag" in o}
+                self.assertEqual(obs["ts-node"]["detour"], "ts-ep")
+                self.assertNotIn("detour", obs["public-node"])
+
+                clients = {c["tag"]: c for c in cfg["http_clients"]}
+                self.assertEqual(clients["rule-set-http"]["detour"], "ts-ep")
+
+                rules = cfg["route"]["rules"]
+                ts_rule = {
+                    "ip_cidr": sbc.TAILNET_EXCLUDE_ADDRESSES,
+                    "action": "route",
+                    "outbound": "ts-ep",
+                }
+                self.assertIn(ts_rule, rules)
+                self.assertLess(rules.index(ts_rule), next(i for i, r in enumerate(rules) if r.get("ip_is_private")))
+
+                if tun:
+                    self.assertEqual(cfg["inbounds"][0]["type"], "tun")
+                    self.assertNotIn("route_exclude_address", cfg["inbounds"][0])
+                else:
+                    self.assertEqual(cfg["inbounds"][0]["type"], "mixed")
+
+                if shutil.which("sing-box"):
+                    with tempfile.TemporaryDirectory() as td:
+                        p = Path(td) / "client.json"
+                        p.write_text(json.dumps(cfg))
+                        res = subprocess.run(
+                            ["sing-box", "check", "-c", str(p)],
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+        # Identical cache file path, cache_id (absent), rule-set tags and URLs for cache sharing.
+        self.assertEqual(
+            cfgs[False]["experimental"]["cache_file"],
+            cfgs[True]["experimental"]["cache_file"],
+        )
+        self.assertEqual(cfgs[False]["route"]["rule_set"], cfgs[True]["route"]["rule_set"])
+        # Caller's outbound dicts are not mutated.
+        self.assertNotIn("detour", outbounds[0])
+
+    def test_client_tailscale_disabled_preserves_defaults(self):
+        outbounds = self._outbounds()[:1]
+        cfg = sbc.build_singbox_client_config(outbounds, tun=True)
+        self.assertNotIn("endpoints", cfg)
+        self.assertNotIn("experimental", cfg)
+        self.assertEqual(
+            cfg["inbounds"][0]["route_exclude_address"],
+            sbc.TAILNET_EXCLUDE_ADDRESSES,
+        )
+
+    def test_cli_convert_client_tailscale_uses_env_auth_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_cfg = {
+                "inbounds": [{
+                    "type": "vless",
+                    "tag": "vless-in",
+                    "listen": "::",
+                    "listen_port": 443,
+                    "users": [{"uuid": "11111111-1111-4111-8111-111111111111"}],
+                    "tls": {"enabled": True, "server_name": "example.com"},
+                }]
+            }
+            server_path = Path(td) / "server.json"
+            server_path.write_text(json.dumps(server_cfg))
+            client_path = Path(td) / "client.json"
+            clash_path = Path(td) / "client.yaml"
+            auth_key = "tskey-auth-env-secret-999"
+            env = dict(os.environ, SINGBOX2CLIENT_TS_AUTH_KEY=auth_key)
+            res = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT), "convert", str(server_path),
+                    "--host", "100.64.0.8",
+                    "--client-tailscale",
+                    "--client-tailscale-state-dir", "s2c-ts-bootstrap",
+                    "--client-tailscale-hostname", "phone-bootstrap",
+                    "--rule-set-base-url", "http://100.64.0.8:8080/tok/rule-sets",
+                    "--rule-set-detour", "ts-ep",
+                    "--rule-set-cache-file", "s2c-rules-cache.db",
+                    "--tun",
+                    "--singbox-out", str(client_path),
+                    "--clash-out", str(clash_path),
+                    "--no-serve",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertNotIn(auth_key, res.stdout)
+            self.assertNotIn(auth_key, res.stderr)
+            cfg = json.loads(client_path.read_text())
+            ep = cfg["endpoints"][0]
+            self.assertEqual(ep["auth_key"], auth_key)
+            self.assertEqual(ep["state_directory"], "s2c-ts-bootstrap")
+            self.assertEqual(ep["hostname"], "phone-bootstrap")
+            self.assertEqual(cfg["outbounds"][0]["detour"], "ts-ep")
+            self.assertEqual(cfg["experimental"]["cache_file"]["path"], "s2c-rules-cache.db")
+
+    def test_rule_set_detour_ts_ep_requires_client_tailscale(self):
+        with tempfile.TemporaryDirectory() as td:
+            server_path = Path(td) / "server.json"
+            server_path.write_text(json.dumps({
+                "inbounds": [{
+                    "type": "vless",
+                    "tag": "vless-in",
+                    "listen_port": 443,
+                    "users": [{"uuid": "11111111-1111-4111-8111-111111111111"}],
+                }]
+            }))
+            env = {k: v for k, v in os.environ.items() if k != "SINGBOX2CLIENT_TS_AUTH_KEY"}
+            res = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT), "convert", str(server_path),
+                    "--rule-set-detour", "ts-ep",
+                    "--singbox-out", str(Path(td) / "c.json"),
+                    "--no-serve",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("requires --client-tailscale", res.stderr)
+
+
 class TailnetServeTests(unittest.TestCase):
     def test_bind_validation_only_allows_tailnet_or_loopback(self):
         for host in ("100.64.0.1", "127.0.0.1", "::1"):
@@ -444,6 +694,224 @@ class TailnetServeTests(unittest.TestCase):
         self.assertIn("/tok123/rule-sets", html)
         self.assertIn('addEventListener("pageshow"', html)
         self.assertTrue(html.lstrip().startswith("<!doctype html>"))
+        self.assertIn("Step 1", html)
+        self.assertIn("Step 2", html)
+
+    def test_tailscale_hostname_sanitizes_label(self):
+        self.assertEqual(serve._tailscale_hostname("My Phone_tun"), "my-phone-tun")
+        self.assertEqual(serve._tailscale_hostname("***"), "singbox-client")
+        self.assertLessEqual(len(serve._tailscale_hostname("a" * 100)), 63)
+
+    def test_oauth_minter_caches_token_and_mints_expected_key_payload(self):
+        calls = []
+
+        class FakeResp:
+            def __init__(self, payload):
+                self.payload = json.dumps(payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return self.payload
+
+        def fake_urlopen(req, timeout=0):
+            calls.append(req)
+            if req.full_url.endswith("/oauth/token"):
+                return FakeResp({"access_token": "oauth-token-1", "expires_in": 3600})
+            self.assertTrue(req.full_url.endswith("/tailnet/-/keys"))
+            return FakeResp({"key": f"tskey-auth-minted-{len(calls)}"})
+
+        minter = serve.TailscaleKeyMinter(
+            "cid", "csecret", ["tag:phone"], expiry_seconds=900, api_base="https://api.example.test/v2"
+        )
+        with mock.patch.object(serve.urllib.request, "urlopen", side_effect=fake_urlopen):
+            k1 = minter.mint_auth_key()
+            k2 = minter.mint_auth_key()
+
+        self.assertEqual(k1, "tskey-auth-minted-2")
+        self.assertEqual(k2, "tskey-auth-minted-3")
+        self.assertEqual(len(calls), 3)
+        token_req = calls[0]
+        self.assertEqual(token_req.full_url, "https://api.example.test/v2/oauth/token")
+        form = urllib.parse.parse_qs(token_req.data.decode("utf-8"))
+        self.assertEqual(form["grant_type"], ["client_credentials"])
+        self.assertEqual(form["client_id"], ["cid"])
+        self.assertEqual(form["client_secret"], ["csecret"])
+
+        key_req = calls[1]
+        self.assertEqual(key_req.get_header("Authorization"), "Bearer oauth-token-1")
+        body = json.loads(key_req.data.decode("utf-8"))
+        self.assertEqual(body["expirySeconds"], 900)
+        create = body["capabilities"]["devices"]["create"]
+        self.assertEqual(create, {
+            "reusable": False,
+            "ephemeral": False,
+            "preauthorized": True,
+            "tags": ["tag:phone"],
+        })
+
+        # Expired cached token triggers a fresh OAuth token fetch.
+        minter._token_expires_at = time.time() - 1
+        with mock.patch.object(serve.urllib.request, "urlopen", side_effect=fake_urlopen):
+            minter.mint_auth_key()
+        self.assertTrue(calls[-2].full_url.endswith("/oauth/token"))
+
+    def test_main_requires_oauth_settings_and_valid_expiry(self):
+        base = ["--bind", "127.0.0.1", "--port", "65530", "--tailscale-tags", "tag:phone"]
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("TS_OAUTH_CLIENT_ID", "TS_OAUTH_CLIENT_SECRET", "TS_TAGS"):
+                os.environ.pop(key, None)
+            with self.assertRaises(SystemExit) as cm:
+                serve.main(base)
+            self.assertIn("Tailscale OAuth credentials", str(cm.exception))
+
+            creds = [
+                "--tailscale-oauth-client-id", "cid",
+                "--tailscale-oauth-client-secret", "secret",
+                "--tailscale-key-expiry-seconds", "30",
+            ]
+            with self.assertRaises(SystemExit) as cm:
+                serve.main(base + creds)
+            self.assertIn("expiry", str(cm.exception))
+
+    def _make_tailnet_state(self, td, minter, name="Test Phone"):
+        cfg = {
+            "inbounds": [{
+                "type": "vless",
+                "tag": "vless-in",
+                "listen": "::",
+                "listen_port": 443,
+                "users": [{"uuid": "11111111-1111-4111-8111-111111111111"}],
+                "tls": {"enabled": True, "server_name": "example.com"},
+            }]
+        }
+        cfg_path = Path(td) / "server.json"
+        cfg_path.write_text(json.dumps(cfg))
+        httpd = serve.Server(("127.0.0.1", 0), serve.Handler)
+        port = httpd.server_address[1]
+        args = serve.parse_args([
+            "--bind", "127.0.0.1",
+            "--host", "100.64.0.1",
+            "--port", str(port),
+            "--config", str(cfg_path),
+            "--script", str(SCRIPT),
+            "--token", "tok123",
+            "--name", name,
+        ])
+        state = serve.TailnetState(args, {}, minter=minter)
+        httpd.state = state
+        return httpd
+
+    def test_serve_generated_singbox_embeds_minted_key_and_shared_cache(self):
+        class StubMinter:
+            def __init__(self):
+                self.calls = 0
+
+            def mint_auth_key(self):
+                self.calls += 1
+                return f"tskey-auth-e2e-{self.calls}"
+
+        with tempfile.TemporaryDirectory() as td:
+            minter = StubMinter()
+            httpd = self._make_tailnet_state(td, minter)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{httpd.server_address[1]}/tok123"
+            try:
+                with urllib.request.urlopen(f"{base}/client-singbox.json", timeout=60) as r:
+                    boot = json.loads(r.read().decode("utf-8"))
+                with urllib.request.urlopen(f"{base}/client-singbox-tun.json", timeout=60) as r:
+                    tun = json.loads(r.read().decode("utf-8"))
+                with urllib.request.urlopen(f"{base}/client-clash.yaml", timeout=60) as r:
+                    clash_text = r.read().decode("utf-8")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                thread.join(timeout=5)
+
+        self.assertEqual(minter.calls, 2)
+        boot_ep = boot["endpoints"][0]
+        tun_ep = tun["endpoints"][0]
+        self.assertEqual(boot_ep["auth_key"], "tskey-auth-e2e-1")
+        self.assertEqual(tun_ep["auth_key"], "tskey-auth-e2e-2")
+        self.assertEqual(boot_ep["state_directory"], "s2c-ts-bootstrap")
+        self.assertEqual(tun_ep["state_directory"], "s2c-ts-tun")
+        self.assertNotEqual(boot_ep["hostname"], tun_ep["hostname"])
+        self.assertEqual(boot_ep["hostname"], "test-phone-bootstrap")
+        self.assertEqual(tun_ep["hostname"], "test-phone-tun")
+
+        self.assertEqual(boot["outbounds"][0]["server"], "100.64.0.1")
+        self.assertEqual(boot["outbounds"][0]["detour"], "ts-ep")
+        self.assertEqual(boot["http_clients"][0]["detour"], "ts-ep")
+        self.assertEqual(tun["http_clients"][0]["detour"], "ts-ep")
+
+        # Shared persistent rule-set cache and identical remote rule-set URLs/tags.
+        self.assertEqual(
+            boot["experimental"]["cache_file"],
+            {"enabled": True, "path": "s2c-rules-cache.db"},
+        )
+        self.assertEqual(tun["experimental"]["cache_file"], boot["experimental"]["cache_file"])
+        self.assertEqual(boot["route"]["rule_set"], tun["route"]["rule_set"])
+        self.assertIn("http://100.64.0.1:", boot["route"]["rule_set"][0]["url"])
+        self.assertNotIn("route_exclude_address", tun["inbounds"][0])
+
+        # Clash configs still work and never mint Tailscale keys.
+        self.assertIn("proxies:", clash_text)
+        self.assertNotIn("tskey-auth", clash_text)
+
+    def test_serve_generated_passes_auth_key_via_env_not_argv_and_handles_mint_failure(self):
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env") or {}
+            sb_out = Path(cmd[cmd.index("--singbox-out") + 1])
+            sb_out.write_text('{"ok": true}')
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        minter = SimpleNamespace(mint_auth_key=lambda: "tskey-auth-argv-check")
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._make_tailnet_state(td, minter)
+            handler = serve.Handler.__new__(serve.Handler)
+            handler.server = httpd
+            sent = []
+            handler._send = lambda status, body, ct, extra_headers=None: sent.append((status, body, ct))
+            try:
+                with mock.patch.object(serve.subprocess, "run", side_effect=fake_run):
+                    handler._serve_generated("singbox-tun")
+            finally:
+                httpd.server_close()
+
+        self.assertEqual(sent[0][0], 200)
+        self.assertEqual(captured["env"].get("SINGBOX2CLIENT_TS_AUTH_KEY"), "tskey-auth-argv-check")
+        self.assertTrue(all("tskey-auth-argv-check" not in str(part) for part in captured["cmd"]))
+        self.assertIn("--client-tailscale", captured["cmd"])
+        self.assertIn("--client-tailscale-state-dir", captured["cmd"])
+        self.assertIn("s2c-ts-tun", captured["cmd"])
+        detour_idx = captured["cmd"].index("--rule-set-detour")
+        self.assertEqual(captured["cmd"][detour_idx + 1], "ts-ep")
+
+        # Mint failure returns 502 and never spawns the converter.
+        failing_minter = SimpleNamespace(
+            mint_auth_key=lambda: (_ for _ in ()).throw(RuntimeError("oauth secret exploded"))
+        )
+        with tempfile.TemporaryDirectory() as td:
+            httpd = self._make_tailnet_state(td, failing_minter)
+            try:
+                handler = serve.Handler.__new__(serve.Handler)
+                handler.server = httpd
+                sent = []
+                handler._send = lambda status, body, ct, extra_headers=None: sent.append((status, body, ct))
+                with mock.patch.object(serve.subprocess, "run", side_effect=AssertionError("must not run")):
+                    handler._serve_generated("singbox")
+            finally:
+                httpd.server_close()
+        self.assertEqual(sent[0][0], 502)
+        self.assertNotIn(b"oauth secret exploded", sent[0][1])
 
 
 if __name__ == "__main__":
